@@ -1,0 +1,30 @@
+# Query2doc: Query Expansion with Large Language Models
+# Based on the paper from EMNLP 2023
+
+# Core dependencies
+torch>=2.0.0
+transformers>=4.30.0
+
+# Data processing
+pandas>=2.0.0
+numpy>=1.24.0
+
+# Information Retrieval
+pyserini>=0.21.0  # BM25, RM3 implementation (as per paper)
+
+# LLM API
+openai>=1.0.0  # For GPT-3/GPT-4 prompting
+
+# Evaluation metrics
+pytrec_eval>=0.5  # TREC evaluation (MRR, nDCG, Recall)
+
+# Jupyter notebook
+jupyter>=1.0.0
+ipykernel>=6.0.0
+
+# Utilities
+tqdm>=4.65.0
+python-dotenv>=1.0.0
+
+# Optional: HuggingFace datasets
+datasets>=2.14.0
