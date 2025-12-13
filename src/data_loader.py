@@ -484,6 +484,480 @@ def expand_query_dense(query: str, pseudo_doc: str, sep: str = "[SEP]") -> str:
     return f"{query} {sep} {pseudo_doc}"
 
 
+class MSMarcoQADataset(Dataset):
+    """
+    Dataset for MS-MARCO QA with answers from HuggingFace.
+
+    Source: https://huggingface.co/datasets/microsoft/ms_marco
+
+    Columns: query_id, query, query_type, answers, wellFormedAnswers, passages
+    """
+
+    VALID_SPLITS = ['train', 'validation', 'test']
+    VALID_VERSIONS = ['v1.1', 'v2.1']
+
+    def __init__(
+        self,
+        split: str = 'validation',
+        version: str = 'v1.1',
+        cache_dir: Optional[str] = None
+    ):
+        """
+        Args:
+            split: 'train', 'validation', 'test'
+            version: 'v1.1' (102k rows) or 'v2.1' (1.01M rows)
+            cache_dir: Directory to cache downloaded files
+        """
+        if split not in self.VALID_SPLITS:
+            raise ValueError(f"Invalid split '{split}'. Must be one of {self.VALID_SPLITS}")
+        if version not in self.VALID_VERSIONS:
+            raise ValueError(f"Invalid version '{version}'. Must be one of {self.VALID_VERSIONS}")
+
+        self.split = split
+        self.version = version
+        self.cache_dir = cache_dir
+        self.data = None
+        self.qid_to_answers: Dict[str, List[str]] = {}
+        self.qid_to_passages: Dict[str, Dict] = {}
+
+        self._load()
+
+    def _load(self):
+        """Load MS-MARCO QA dataset from HuggingFace."""
+        try:
+            from datasets import load_dataset
+
+            self.data = load_dataset(
+                "microsoft/ms_marco",
+                name=self.version,
+                split=self.split,
+                cache_dir=self.cache_dir
+            )
+
+            # Build lookup dictionaries
+            for item in self.data:
+                qid = str(item['query_id'])
+                self.qid_to_answers[qid] = item.get('answers', [])
+                self.qid_to_passages[qid] = item.get('passages', {})
+
+        except ImportError:
+            raise ImportError("Please install 'datasets' package: pip install datasets")
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __getitem__(self, idx) -> Dict:
+        """
+        Returns:
+            dict with keys: query_id, query, query_type, answers,
+                           wellFormedAnswers, passages
+        """
+        item = self.data[idx]
+        return {
+            'query_id': str(item['query_id']),
+            'query': item['query'],
+            'query_type': item.get('query_type', ''),
+            'answers': item.get('answers', []),
+            'wellFormedAnswers': item.get('wellFormedAnswers', []),
+            'passages': item.get('passages', {})
+        }
+
+    def get_answers_by_id(self, qid: str) -> List[str]:
+        """Get answers for a query ID."""
+        return self.qid_to_answers.get(str(qid), [])
+
+    def get_passages_by_id(self, qid: str) -> Dict:
+        """Get passages for a query ID."""
+        return self.qid_to_passages.get(str(qid), {})
+
+    def get_all_query_ids(self) -> List[str]:
+        """Get all query IDs."""
+        return list(self.qid_to_answers.keys())
+
+
+def load_msmarco_qa(
+    split: str = 'validation',
+    version: str = 'v1.1',
+    cache_dir: Optional[str] = None
+) -> MSMarcoQADataset:
+    """
+    Load MS-MARCO QA dataset with answers from HuggingFace.
+
+    Args:
+        split: 'train', 'validation', 'test'
+        version: 'v1.1' (102k rows) or 'v2.1' (1.01M rows)
+        cache_dir: Directory to cache downloaded files
+
+    Returns:
+        MSMarcoQADataset instance
+
+    Example:
+        >>> qa_data = load_msmarco_qa('validation', 'v1.1')
+        >>> print(qa_data[0])
+        {'query_id': '...', 'query': '...', 'answers': [...], ...}
+
+        >>> # Get answers by query ID
+        >>> answers = qa_data.get_answers_by_id('1048585')
+    """
+    return MSMarcoQADataset(split=split, version=version, cache_dir=cache_dir)
+
+
+# =============================================================================
+# TREC Deep Learning Track 2019/2020 DataLoaders
+# =============================================================================
+
+class TRECQrelsDataset(Dataset):
+    """
+    Dataset for TREC DL relevance judgments.
+
+    Format: query_id Q0 passage_id relevance (space-separated)
+
+    Relevance levels for TREC DL:
+    - 0: Not relevant
+    - 1: Related
+    - 2: Highly relevant
+    - 3: Perfectly relevant
+    """
+
+    def __init__(self, file_path: str):
+        """
+        Args:
+            file_path: Path to TREC qrels file (e.g., 2019qrels-pass.txt)
+        """
+        self.file_path = file_path
+        self.qrels: List[Tuple[str, str, int]] = []  # (qid, pid, relevance)
+        self.qid_to_pids: Dict[str, List[Tuple[str, int]]] = {}  # qid -> [(pid, rel), ...]
+        self.qid_to_relevant: Dict[str, List[str]] = {}  # qid -> [relevant pids]
+
+        self._load()
+
+    def _load(self):
+        """Load TREC format qrels."""
+        with open(self.file_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    # TREC format: query_id Q0 passage_id relevance
+                    parts = line.split()
+                    if len(parts) >= 4:
+                        qid = parts[0]
+                        pid = parts[2]
+                        rel = int(parts[3])
+
+                        self.qrels.append((qid, pid, rel))
+
+                        # Store all judgments
+                        if qid not in self.qid_to_pids:
+                            self.qid_to_pids[qid] = []
+                        self.qid_to_pids[qid].append((pid, rel))
+
+                        # Store only relevant passages (rel > 0)
+                        if rel > 0:
+                            if qid not in self.qid_to_relevant:
+                                self.qid_to_relevant[qid] = []
+                            self.qid_to_relevant[qid].append(pid)
+
+    def __len__(self) -> int:
+        return len(self.qrels)
+
+    def __getitem__(self, idx) -> Tuple[str, str, int]:
+        return self.qrels[idx]
+
+    def get_relevant_passages(self, qid: str, min_relevance: int = 1) -> List[str]:
+        """Get relevant passage IDs for a query with minimum relevance."""
+        if qid not in self.qid_to_pids:
+            return []
+        return [pid for pid, rel in self.qid_to_pids[qid] if rel >= min_relevance]
+
+    def get_all_judgments(self, qid: str) -> List[Tuple[str, int]]:
+        """Get all (passage_id, relevance) pairs for a query."""
+        return self.qid_to_pids.get(qid, [])
+
+    def get_all_query_ids(self) -> List[str]:
+        """Get all unique query IDs."""
+        return list(self.qid_to_pids.keys())
+
+    def to_dict(self) -> Dict[str, Dict[str, int]]:
+        """Convert to nested dict format: {qid: {pid: rel}}."""
+        result = {}
+        for qid, judgments in self.qid_to_pids.items():
+            result[qid] = {pid: rel for pid, rel in judgments}
+        return result
+
+
+class TRECTop1000Dataset(Dataset):
+    """
+    Dataset for TREC DL top-1000 candidate passages.
+
+    Format: query_id <TAB> passage_id <TAB> query_text <TAB> passage_text
+
+    This contains the candidate passages to re-rank for evaluation.
+    """
+
+    def __init__(self, file_path: str):
+        """
+        Args:
+            file_path: Path to top1000 TSV file
+                      (e.g., msmarco-passagetest2019-top1000.tsv)
+        """
+        self.file_path = file_path
+        self.data: List[Dict] = []
+        self.qid_to_candidates: Dict[str, List[Dict]] = {}
+        self.pid_to_text: Dict[str, str] = {}
+
+        self._load()
+
+    def _load(self):
+        """Load top1000 candidates."""
+        with open(self.file_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    parts = line.split('\t')
+                    if len(parts) >= 4:
+                        qid = parts[0]
+                        pid = parts[1]
+                        query = parts[2]
+                        passage = parts[3]
+
+                        item = {
+                            'qid': qid,
+                            'pid': pid,
+                            'query': query,
+                            'passage': passage
+                        }
+                        self.data.append(item)
+
+                        # Group by query
+                        if qid not in self.qid_to_candidates:
+                            self.qid_to_candidates[qid] = []
+                        self.qid_to_candidates[qid].append(item)
+
+                        # Store passage text
+                        self.pid_to_text[pid] = passage
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __getitem__(self, idx) -> Dict:
+        return self.data[idx]
+
+    def get_candidates_for_query(self, qid: str) -> List[Dict]:
+        """Get all candidate passages for a query."""
+        return self.qid_to_candidates.get(qid, [])
+
+    def get_passage_text(self, pid: str) -> Optional[str]:
+        """Get passage text by passage ID."""
+        return self.pid_to_text.get(pid)
+
+    def get_all_query_ids(self) -> List[str]:
+        """Get all unique query IDs."""
+        return list(self.qid_to_candidates.keys())
+
+    def get_query_text(self, qid: str) -> Optional[str]:
+        """Get query text by query ID."""
+        candidates = self.qid_to_candidates.get(qid, [])
+        if candidates:
+            return candidates[0]['query']
+        return None
+
+
+class TRECDLDataset(Dataset):
+    """
+    Dataset for TREC Deep Learning Track evaluation.
+
+    Combines:
+    - Queries (msmarco-test20XX-queries.tsv)
+    - Qrels (20XXqrels-pass.txt)
+    - Top-1000 candidates (msmarco-passagetest20XX-top1000.tsv)
+    - Optional: Pseudo-documents from Query2doc
+
+    Suitable for re-ranking evaluation on TREC DL 2019/2020.
+    """
+
+    def __init__(
+        self,
+        queries_path: str,
+        qrels_path: str,
+        top1000_path: str,
+        pseudo_docs: Optional[PseudoDocDataset] = None
+    ):
+        """
+        Args:
+            queries_path: Path to queries TSV file
+            qrels_path: Path to TREC qrels file
+            top1000_path: Path to top1000 candidates TSV file
+            pseudo_docs: Optional PseudoDocDataset for query expansion
+        """
+        self.queries = QueryDataset(queries_path)
+        self.qrels = TRECQrelsDataset(qrels_path)
+        self.top1000 = TRECTop1000Dataset(top1000_path)
+        self.pseudo_docs = pseudo_docs
+
+        # Get queries that have both qrels and candidates
+        qrels_qids = set(self.qrels.get_all_query_ids())
+        top1000_qids = set(self.top1000.get_all_query_ids())
+        self.query_ids = list(qrels_qids.intersection(top1000_qids))
+
+        print(f"Loaded {len(self.query_ids)} queries with both qrels and candidates")
+
+    def __len__(self) -> int:
+        return len(self.query_ids)
+
+    def __getitem__(self, idx) -> Dict:
+        """
+        Returns:
+            dict with keys: qid, query, candidates, qrels, pseudo_doc (optional)
+        """
+        qid = self.query_ids[idx]
+        query = self.queries.get_by_id(qid) or self.top1000.get_query_text(qid)
+
+        # Get candidate passages
+        candidates = self.top1000.get_candidates_for_query(qid)
+
+        # Get relevance judgments
+        qrels = self.qrels.get_all_judgments(qid)
+        qrels_dict = {pid: rel for pid, rel in qrels}
+
+        result = {
+            'qid': qid,
+            'query': query,
+            'candidates': candidates,
+            'qrels': qrels_dict,
+            'num_candidates': len(candidates),
+            'num_relevant': len([r for r in qrels_dict.values() if r > 0])
+        }
+
+        # Add pseudo-doc if available
+        if self.pseudo_docs:
+            pseudo_doc = self.pseudo_docs.get_by_id(qid)
+            result['pseudo_doc'] = pseudo_doc
+
+        return result
+
+    def get_query_with_expansion(
+        self,
+        qid: str,
+        method: str = 'sparse',
+        n: int = 5
+    ) -> Optional[str]:
+        """
+        Get expanded query using pseudo-document.
+
+        Args:
+            qid: Query ID
+            method: 'sparse' for BM25, 'dense' for dense retrieval
+            n: Number of query repetitions for sparse (default: 5)
+
+        Returns:
+            Expanded query string or None if no pseudo-doc
+        """
+        if not self.pseudo_docs:
+            return None
+
+        query = self.queries.get_by_id(qid) or self.top1000.get_query_text(qid)
+        pseudo_doc = self.pseudo_docs.get_by_id(qid)
+
+        if not query or not pseudo_doc:
+            return None
+
+        if method == 'sparse':
+            return expand_query_sparse(query, pseudo_doc, n=n)
+        else:
+            return expand_query_dense(query, pseudo_doc)
+
+    def get_reranking_pairs(self, qid: str) -> List[Tuple[str, str, int]]:
+        """
+        Get (query, passage, relevance) pairs for re-ranking.
+
+        Args:
+            qid: Query ID
+
+        Returns:
+            List of (query, passage_text, relevance) tuples
+        """
+        query = self.queries.get_by_id(qid) or self.top1000.get_query_text(qid)
+        candidates = self.top1000.get_candidates_for_query(qid)
+        qrels = {pid: rel for pid, rel in self.qrels.get_all_judgments(qid)}
+
+        pairs = []
+        for cand in candidates:
+            rel = qrels.get(cand['pid'], 0)
+            pairs.append((query, cand['passage'], rel))
+
+        return pairs
+
+    def get_statistics(self) -> Dict:
+        """Get dataset statistics."""
+        total_candidates = sum(
+            len(self.top1000.get_candidates_for_query(qid))
+            for qid in self.query_ids
+        )
+        total_relevant = sum(
+            len(self.qrels.get_relevant_passages(qid))
+            for qid in self.query_ids
+        )
+
+        return {
+            'num_queries': len(self.query_ids),
+            'total_candidates': total_candidates,
+            'avg_candidates_per_query': total_candidates / len(self.query_ids),
+            'total_relevant': total_relevant,
+            'avg_relevant_per_query': total_relevant / len(self.query_ids),
+            'has_pseudo_docs': self.pseudo_docs is not None
+        }
+
+
+def load_trec_dl(
+    data_dir: str,
+    year: str = '2019',
+    pseudo_docs_cache: Optional[str] = None
+) -> TRECDLDataset:
+    """
+    Load TREC Deep Learning Track dataset.
+
+    Args:
+        data_dir: Path to trec_dl_20XX directory
+        year: '2019' or '2020'
+        pseudo_docs_cache: Optional cache directory for pseudo-documents
+
+    Returns:
+        TRECDLDataset instance
+
+    Example:
+        >>> # Load TREC DL 2019
+        >>> trec19 = load_trec_dl("data/trec_dl_2019", year="2019")
+        >>> print(trec19.get_statistics())
+
+        >>> # Load with pseudo-documents for query expansion
+        >>> trec19 = load_trec_dl(
+        ...     "data/trec_dl_2019",
+        ...     year="2019",
+        ...     pseudo_docs_cache="data/pseudo_docs"
+        ... )
+        >>> expanded = trec19.get_query_with_expansion("1108939", method="sparse")
+    """
+    queries_path = os.path.join(data_dir, f"msmarco-test{year}-queries.tsv")
+    qrels_path = os.path.join(data_dir, f"{year}qrels-pass.txt")
+    top1000_path = os.path.join(data_dir, f"msmarco-passagetest{year}-top1000.tsv")
+
+    # Load pseudo-documents if cache dir provided
+    pseudo_docs = None
+    if pseudo_docs_cache:
+        split = f"trec_dl{year}"
+        try:
+            pseudo_docs = load_pseudo_documents(split, cache_dir=pseudo_docs_cache)
+        except Exception as e:
+            print(f"Warning: Could not load pseudo-documents for {split}: {e}")
+
+    return TRECDLDataset(
+        queries_path=queries_path,
+        qrels_path=qrels_path,
+        top1000_path=top1000_path,
+        pseudo_docs=pseudo_docs
+    )
+
+
 if __name__ == "__main__":
     # Example usage
     DATA_DIR = "data/raw"
